@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       allow_debug_keystore_recovery:
-        description: "Controlled recovery ONLY if original debug.keystore & DEBUG_KEYSTORE_BASE64 are permanently missing (never auto-runs on push)"
+        description: "Force fresh replacement debug keystore recovery ONLY when existing keystore & secrets are missing or invalid"
         required: false
         type: boolean
         default: false
@@ -184,12 +184,12 @@ jobs:
           echo "Generating Gradle ${{ steps.project_config.outputs.gradle_version }} wrapper files..."
           gradle wrapper --gradle-version "${{ steps.project_config.outputs.gradle_version }}" --distribution-type bin --no-daemon
 
-      - name: Verify Gradle wrapper and prepare signing keystore
-        id: prepare_keystore
+      - name: Verify Gradle wrapper and check keystore sources
+        id: check_keystore_sources
         shell: bash
         env:
           DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
-          ALLOW_RECOVERY: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_debug_keystore_recovery }}
+          DEBUG_KEYSTORE_PASSWORD: ${{ secrets.DEBUG_KEYSTORE_PASSWORD }}
         run: |
           set -euo pipefail
 
@@ -211,12 +211,19 @@ jobs:
           TMP_KS="$(mktemp)"
           cleanup_ks() {
             rm -f "$TMP_KS"
-            unset DEBUG_KEYSTORE_BASE64 KS_VALIDATE_PASS KS_GEN_PASS || true
+            unset DEBUG_KEYSTORE_BASE64 DEBUG_KEYSTORE_PASSWORD KS_VALIDATE_PASS || true
           }
           trap cleanup_ks EXIT
 
           # Preserve production/release signing credentials untouched (debug.keystore is isolated to debugConfig).
-          export KS_VALIDATE_PASS="android"
+          if [[ -n "${DEBUG_KEYSTORE_PASSWORD:-}" ]]; then
+            export KS_VALIDATE_PASS="${DEBUG_KEYSTORE_PASSWORD}"
+          else
+            export KS_VALIDATE_PASS="android"
+          fi
+
+          NEEDS_CACHE_OR_GEN="false"
+          KEYSTORE_SOURCE=""
 
           if [[ -f "debug.keystore" ]]; then
             # Priority 1: Existing local debug.keystore (never overwritten or replaced)
@@ -248,11 +255,61 @@ jobs:
             chmod 600 debug.keystore
             KEYSTORE_SOURCE="restored from debug.keystore.base64"
             echo "Restored and validated debug.keystore from debug.keystore.base64."
-          elif [[ "${ALLOW_RECOVERY:-false}" == "true" ]]; then
-            # Priority 4: Explicit, controlled manual recovery via workflow_dispatch only
-            echo "::warning::Running controlled debug keystore recovery (original debug.keystore / DEBUG_KEYSTORE_BASE64 absent). Never runs automatically on push."
-            export KS_GEN_PASS="android"
+          else
+            NEEDS_CACHE_OR_GEN="true"
+            echo "No local debug.keystore, DEBUG_KEYSTORE_BASE64 secret, or debug.keystore.base64 found; checking persistent CI cache."
+          fi
+
+          {
+            echo "needs_cache_or_gen=$NEEDS_CACHE_OR_GEN"
+            echo "keystore_source=$KEYSTORE_SOURCE"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore persisted CI debug keystore from cache
+        if: steps.check_keystore_sources.outputs.needs_cache_or_gen == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.allow_debug_keystore_recovery)
+        id: restore_keystore_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: debug.keystore
+          key: android-debug-keystore-v1
+
+      - name: Prepare or initialize single-use CI debug keystore
+        id: prepare_keystore
+        shell: bash
+        env:
+          DEBUG_KEYSTORE_PASSWORD: ${{ secrets.DEBUG_KEYSTORE_PASSWORD }}
+          NEEDS_CACHE_OR_GEN: ${{ steps.check_keystore_sources.outputs.needs_cache_or_gen }}
+          INITIAL_KEYSTORE_SOURCE: ${{ steps.check_keystore_sources.outputs.keystore_source }}
+        run: |
+          set -euo pipefail
+
+          TMP_KS="$(mktemp)"
+          cleanup_ks() {
             rm -f "$TMP_KS"
+            unset DEBUG_KEYSTORE_PASSWORD KS_VALIDATE_PASS KS_GEN_PASS || true
+          }
+          trap cleanup_ks EXIT
+
+          if [[ -n "${DEBUG_KEYSTORE_PASSWORD:-}" ]]; then
+            export KS_VALIDATE_PASS="${DEBUG_KEYSTORE_PASSWORD}"
+          else
+            export KS_VALIDATE_PASS="android"
+          fi
+
+          SHOULD_SAVE_CACHE="false"
+          KEYSTORE_SOURCE="$INITIAL_KEYSTORE_SOURCE"
+
+          if [[ "$NEEDS_CACHE_OR_GEN" != "true" ]]; then
+            echo "Keystore already verified from primary source: $KEYSTORE_SOURCE"
+          elif [[ -f "debug.keystore" ]] && keytool -list -keystore debug.keystore -alias androiddebugkey -storepass:env KS_VALIDATE_PASS >/dev/null 2>&1; then
+            # Priority 4: Reused persisted keystore from GitHub Actions cache
+            chmod 600 debug.keystore
+            KEYSTORE_SOURCE="reused from persistent GitHub Actions cache (android-debug-keystore-v1)"
+            echo "Restored and validated existing debug.keystore from persistent CI cache."
+          else
+            # Priority 5: Controlled one-time generation when original keystore is absent (cached immediately for reuse)
+            rm -f debug.keystore "$TMP_KS"
+            export KS_GEN_PASS="$KS_VALIDATE_PASS"
             keytool -genkeypair \
               -keystore "$TMP_KS" \
               -storepass:env KS_GEN_PASS \
@@ -263,23 +320,34 @@ jobs:
               -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
             if ! keytool -list -keystore "$TMP_KS" -alias androiddebugkey -storepass:env KS_VALIDATE_PASS >/dev/null 2>&1; then
-              echo "::error::Controlled recovery failed to produce a valid debug.keystore."
+              echo "::error::Failed to validate newly generated debug.keystore."
               exit 1
             fi
             mv -f "$TMP_KS" debug.keystore
             chmod 600 debug.keystore
-            KEYSTORE_SOURCE="controlled manual recovery (workflow_dispatch) — configure DEBUG_KEYSTORE_BASE64 & update Firebase SHA-1/SHA-256"
-            echo "::warning::A replacement debug.keystore was generated for this manual recovery build. Update Firebase Console Android OAuth SHA-1/SHA-256 and store a consistent keystore in GitHub Secret DEBUG_KEYSTORE_BASE64."
-          else
-            echo "::error::No debug signing keystore found (checked workspace debug.keystore, secret DEBUG_KEYSTORE_BASE64, and debug.keystore.base64). Refusing to silently generate a new keystore on push. Configure GitHub Secret DEBUG_KEYSTORE_BASE64 with your original keystore's base64, or run Actions -> workflow_dispatch with allow_debug_keystore_recovery=true."
-            exit 1
+            SHOULD_SAVE_CACHE="true"
+            KEYSTORE_SOURCE="generated once via keytool & cached (android-debug-keystore-v1); configure DEBUG_KEYSTORE_BASE64 for permanent storage"
+            echo "::warning::Generated a new debug.keystore once because original debug.keystore / DEBUG_KEYSTORE_BASE64 were unavailable. It will be cached for future push builds. Configure GitHub Secret DEBUG_KEYSTORE_BASE64 for permanent secret storage and add the printed SHA-1/SHA-256 to Firebase Console if needed."
           fi
 
-          echo "keystore_source=$KEYSTORE_SOURCE" >> "$GITHUB_OUTPUT"
+          {
+            echo "keystore_source=$KEYSTORE_SOURCE"
+            echo "should_save_cache=$SHOULD_SAVE_CACHE"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Persist generated debug keystore in CI cache for future push builds
+        if: steps.prepare_keystore.outputs.should_save_cache == 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: debug.keystore
+          key: android-debug-keystore-v1
 
       - name: Extract and verify signing fingerprints (SHA-1 & SHA-256)
         id: signing_fingerprints
         shell: bash
+        env:
+          DEBUG_KEYSTORE_PASSWORD: ${{ secrets.DEBUG_KEYSTORE_PASSWORD }}
         run: |
           set -euo pipefail
 
@@ -316,7 +384,9 @@ jobs:
 
           # Cross-check with keytool when standard debugConfig or CI STORE_PASSWORD env is available (no passwords logged)
           KEYTOOL_VERIFIED="signingReport"
-          if [[ "$SIGNING_CONFIG" == "debugConfig" ]]; then
+          if [[ -n "${DEBUG_KEYSTORE_PASSWORD:-}" ]]; then
+            export KS_CHECK_PASS="${DEBUG_KEYSTORE_PASSWORD}"
+          elif [[ "$SIGNING_CONFIG" == "debugConfig" ]]; then
             export KS_CHECK_PASS="android"
           elif [[ -n "${STORE_PASSWORD:-}" ]]; then
             export KS_CHECK_PASS="${STORE_PASSWORD}"
