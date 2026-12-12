@@ -86,12 +86,13 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.example.R
 import com.example.data.local.ChatMessageEntity
 import com.example.data.model.AgentRole
@@ -126,19 +127,37 @@ fun CommandCenterScreen(
 
     val listState = rememberLazyListState()
 
-    // TextToSpeech engine for Voice Intelligence (Module 34 & 50)
+    // Lazy TextToSpeech initialization on first Speak click so startup frame never blocks on TTS IPC
+    var ttsInstance by remember { mutableStateOf<TextToSpeech?>(null) }
     var ttsReady by remember { mutableStateOf(false) }
-    val tts = remember {
-        var instance: TextToSpeech? = null
-        instance = TextToSpeech(context) { status ->
-            ttsReady = status == TextToSpeech.SUCCESS
-        }
-        instance
-    }
+    var pendingSpeech by remember { mutableStateOf<Pair<String, Locale>?>(null) }
     DisposableEffect(Unit) {
         onDispose {
-            tts.stop()
-            tts.shutdown()
+            ttsInstance?.stop()
+            ttsInstance?.shutdown()
+            ttsInstance = null
+        }
+    }
+    val speakText: (String, Long) -> Unit = { text, msgId ->
+        val locale = Locale.forLanguageTag(prefs.preferredLanguage.localeTag)
+        val snippet = text.take(1500)
+        val currentTts = ttsInstance
+        if (currentTts == null) {
+            pendingSpeech = snippet to locale
+            ttsInstance = TextToSpeech(context.applicationContext) { status ->
+                ttsReady = status == TextToSpeech.SUCCESS
+                if (status == TextToSpeech.SUCCESS) {
+                    val queued = pendingSpeech
+                    pendingSpeech = null
+                    if (queued != null) {
+                        ttsInstance?.language = queued.second
+                        ttsInstance?.speak(queued.first, TextToSpeech.QUEUE_FLUSH, null, "msg_$msgId")
+                    }
+                }
+            }
+        } else if (ttsReady) {
+            currentTts.language = locale
+            currentTts.speak(snippet, TextToSpeech.QUEUE_FLUSH, null, "msg_$msgId")
         }
     }
 
@@ -210,8 +229,13 @@ fun CommandCenterScreen(
                 .fillMaxWidth()
                 .background(MaterialTheme.colorScheme.surface)
         ) {
-            Image(
-                painter = painterResource(id = R.drawable.img_hero_core_1797049665102),
+            AsyncImage(
+                model = remember(context) {
+                    ImageRequest.Builder(context)
+                        .data(R.drawable.img_hero_core_1797049665102)
+                        .crossfade(true)
+                        .build()
+                },
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 alpha = 0.24f,
@@ -507,10 +531,7 @@ fun CommandCenterScreen(
                 ChatBubbleCard(
                     message = msg,
                     onSpeak = {
-                        if (ttsReady) {
-                            tts.language = Locale.forLanguageTag(prefs.preferredLanguage.localeTag)
-                            tts.speak(msg.text.take(1500), TextToSpeech.QUEUE_FLUSH, null, "msg_${msg.id}")
-                        }
+                        speakText(msg.text, msg.id)
                     },
                     onSaveMemory = {
                         viewModel.saveChatResponseAsMemory(

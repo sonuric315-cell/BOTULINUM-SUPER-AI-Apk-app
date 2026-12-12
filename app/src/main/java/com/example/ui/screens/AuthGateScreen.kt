@@ -40,6 +40,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -47,11 +48,12 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.example.R
 import com.example.security.attemptAutoSignIn
 import com.example.security.onGoogleSignInClicked
@@ -69,6 +71,7 @@ fun AuthGateScreen(
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
+        withFrameNanos { }
         attemptAutoSignIn(
             context = context,
             credentialManager = credentialManager,
@@ -114,8 +117,13 @@ fun AuthGateScreen(
                     .size(118.dp)
                     .border(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f), CircleShape)
             ) {
-                Image(
-                    painter = painterResource(id = R.drawable.img_owner_shield_1797049663295),
+                AsyncImage(
+                    model = remember(context) {
+                        ImageRequest.Builder(context)
+                            .data(R.drawable.img_owner_shield_1797049663295)
+                            .crossfade(true)
+                            .build()
+                    },
                     contentDescription = "Botulinum AI Owner Shield",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier

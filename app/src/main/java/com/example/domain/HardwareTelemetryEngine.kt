@@ -42,6 +42,25 @@ data class BenchmarkReport(
 
 object HardwareTelemetryEngine {
 
+    fun initialPlaceholder(): HardwareTelemetry {
+        val cores = Runtime.getRuntime().availableProcessors()
+        return HardwareTelemetry(
+            deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+            cpuCores = cores,
+            abi = Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a",
+            totalRamMb = 4096L,
+            availableRamMb = 2048L,
+            freeStorageGb = 16.0,
+            totalStorageGb = 64.0,
+            batteryPercent = 100,
+            isCharging = true,
+            thermalStatusLabel = "Nominal",
+            networkAvailable = true,
+            recommendedProfile = HardwareProfile.BALANCED,
+            recommendedModelNote = "Use Gemini 4 Hydrogen with Flash-Lite fallback (8K context)"
+        )
+    }
+
     fun collectTelemetry(context: Context): HardwareTelemetry {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memInfo = ActivityManager.MemoryInfo()

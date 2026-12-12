@@ -50,12 +50,25 @@ jobs:
             exit 1
           fi
 
-          if [[ ! -f "gradlew" || ! -f "gradle/wrapper/gradle-wrapper.properties" || ! -f "gradle/wrapper/gradle-wrapper.jar" ]]; then
-            echo "::error::Gradle wrapper files (gradlew / gradle/wrapper/*) are incomplete or missing."
-            exit 1
+          GRADLE_DIST=""
+          GRADLE_VERSION="9.3.1"
+          if [[ -f "gradle/wrapper/gradle-wrapper.properties" ]]; then
+            GRADLE_DIST=$(grep -E '^distributionUrl=' gradle/wrapper/gradle-wrapper.properties | cut -d'=' -f2- | tr -d '\r' || true)
+            DETECTED_GRADLE_VER=$(printf '%s\n' "$GRADLE_DIST" | sed -nE 's/.*gradle-([0-9]+\.[0-9]+(\.[0-9]+)?)-(bin|all)\.zip.*/\1/p')
+            if [[ -n "$DETECTED_GRADLE_VER" ]]; then
+              GRADLE_VERSION="$DETECTED_GRADLE_VER"
+            fi
           fi
 
-          GRADLE_DIST=$(grep -E '^distributionUrl=' gradle/wrapper/gradle-wrapper.properties | cut -d'=' -f2- | tr -d '\r')
+          WRAPPER_COMPLETE="true"
+          MISSING_WRAPPER_FILES=()
+          for required_file in "gradlew" "gradle/wrapper/gradle-wrapper.properties" "gradle/wrapper/gradle-wrapper.jar"; do
+            if [[ ! -s "$required_file" ]]; then
+              WRAPPER_COMPLETE="false"
+              MISSING_WRAPPER_FILES+=("$required_file")
+            fi
+          done
+
           AGP_VERSION=$(grep -E '^agp\s*=' gradle/libs.versions.toml 2>/dev/null | head -n1 | sed -E 's/.*=\s*"([^"]+)".*/\1/' || echo "unknown")
           KOTLIN_VERSION=$(grep -E '^kotlin\s*=' gradle/libs.versions.toml 2>/dev/null | head -n1 | sed -E 's/.*=\s*"([^"]+)".*/\1/' || echo "unknown")
           COMPILE_SDK=$(grep -E 'compileSdk' "$APP_BUILD_FILE" | head -n1 | xargs || echo "unknown")
@@ -75,7 +88,12 @@ jobs:
 
           echo "Settings file      : $SETTINGS_FILE"
           echo "App build file     : $APP_BUILD_FILE"
-          echo "Gradle distribution: $GRADLE_DIST"
+          echo "Gradle distribution: ${GRADLE_DIST:-none (defaulting to $GRADLE_VERSION)}"
+          echo "Gradle version     : $GRADLE_VERSION"
+          echo "Wrapper complete   : $WRAPPER_COMPLETE"
+          if [[ "$WRAPPER_COMPLETE" != "true" ]]; then
+            echo "::notice::Missing/empty Gradle wrapper files (${MISSING_WRAPPER_FILES[*]}); workflow will regenerate Gradle $GRADLE_VERSION wrapper."
+          fi
           echo "AGP version        : $AGP_VERSION"
           echo "Kotlin version     : $KOTLIN_VERSION"
           echo "compileSdk         : $COMPILE_SDK"
@@ -97,7 +115,8 @@ jobs:
             echo "java_version=$REQUIRED_JAVA"
             echo "agp_version=$AGP_VERSION"
             echo "kotlin_version=$KOTLIN_VERSION"
-            echo "gradle_dist=$GRADLE_DIST"
+            echo "gradle_version=$GRADLE_VERSION"
+            echo "wrapper_complete=$WRAPPER_COMPLETE"
           } >> "$GITHUB_OUTPUT"
 
       - name: Set up Java JDK ${{ steps.project_config.outputs.java_version }}
@@ -138,15 +157,43 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-m2-robolectric-
 
-      - name: Set up Gradle
+      - name: Set up Gradle (existing wrapper)
+        if: steps.project_config.outputs.wrapper_complete == 'true'
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-home-cache-cleanup: true
 
-      - name: Prepare Gradle wrapper and debug keystore
+      - name: Set up Gradle ${{ steps.project_config.outputs.gradle_version }} (bootstrap missing wrapper)
+        if: steps.project_config.outputs.wrapper_complete != 'true'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ steps.project_config.outputs.gradle_version }}
+          gradle-home-cache-cleanup: true
+
+      - name: Restore missing Gradle wrapper files
+        if: steps.project_config.outputs.wrapper_complete != 'true'
         shell: bash
         run: |
           set -euo pipefail
+          echo "Generating Gradle ${{ steps.project_config.outputs.gradle_version }} wrapper files..."
+          gradle wrapper --gradle-version "${{ steps.project_config.outputs.gradle_version }}" --distribution-type bin --no-daemon
+
+      - name: Verify Gradle wrapper and prepare debug keystore
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for required_file in "gradlew" "gradle/wrapper/gradle-wrapper.properties" "gradle/wrapper/gradle-wrapper.jar"; do
+            if [[ ! -s "$required_file" ]]; then
+              echo "::error::Required Gradle wrapper file '$required_file' is still missing or empty."
+              exit 1
+            fi
+          done
+
+          if ! jar tf gradle/wrapper/gradle-wrapper.jar >/dev/null 2>&1; then
+            echo "::error::gradle/wrapper/gradle-wrapper.jar is corrupted or not a valid JAR archive."
+            exit 1
+          fi
 
           chmod +x ./gradlew
           ./gradlew --version --no-daemon
