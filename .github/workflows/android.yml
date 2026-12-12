@@ -178,7 +178,8 @@ jobs:
           echo "Generating Gradle ${{ steps.project_config.outputs.gradle_version }} wrapper files..."
           gradle wrapper --gradle-version "${{ steps.project_config.outputs.gradle_version }}" --distribution-type bin --no-daemon
 
-      - name: Verify Gradle wrapper and prepare debug keystore
+      - name: Verify Gradle wrapper and prepare signing keystore
+        id: prepare_keystore
         shell: bash
         run: |
           set -euo pipefail
@@ -198,27 +199,174 @@ jobs:
           chmod +x ./gradlew
           ./gradlew --version --no-daemon
 
-          # debug.keystore is listed in .gitignore; restore from tracked debug.keystore.base64 if absent
-          if [[ ! -f "debug.keystore" ]]; then
-            if [[ -f "debug.keystore.base64" ]]; then
-              base64 -d debug.keystore.base64 > debug.keystore
-              keytool -list -keystore debug.keystore -storepass android >/dev/null
-              echo "Restored debug.keystore from debug.keystore.base64."
-            else
-              echo "::warning::debug.keystore and debug.keystore.base64 not found; generating standard Android debug keystore."
-              keytool -genkeypair -v \
-                -keystore debug.keystore \
-                -storepass android \
-                -alias androiddebugkey \
-                -keypass android \
-                -keyalg RSA \
-                -keysize 2048 \
-                -validity 10000 \
-                -dname "CN=Android Debug,O=Android,C=US"
+          # Never replace or regenerate an existing keystore.
+          # Only materialize debug.keystore from tracked debug.keystore.base64 when debug.keystore is absent.
+          if [[ -f "debug.keystore" ]]; then
+            KEYSTORE_SOURCE="existing repository debug.keystore (preserved)"
+            echo "Using existing debug.keystore without modification."
+          elif [[ -f "debug.keystore.base64" ]]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+            KEYSTORE_SOURCE="restored from tracked debug.keystore.base64"
+            echo "Restored debug.keystore from tracked debug.keystore.base64."
+          else
+            echo "::error::Neither debug.keystore nor debug.keystore.base64 was found. Refusing to generate a new keystore so APK signing fingerprints remain consistent."
+            exit 1
+          fi
+
+          echo "keystore_source=$KEYSTORE_SOURCE" >> "$GITHUB_OUTPUT"
+
+      - name: Extract and verify signing fingerprints (SHA-1 & SHA-256)
+        id: signing_fingerprints
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REPORT_FILE="$(mktemp)"
+          trap 'rm -f "$REPORT_FILE"' EXIT
+
+          ./gradlew :app:signingReport --no-daemon --no-configuration-cache > "$REPORT_FILE"
+
+          # Parse the exact debug APK variant block from Gradle signingReport
+          SIGNING_CONFIG=$(awk '/^Variant: debug$/{f=1;next} /^Variant: |^----------$/{if(f)exit} f && /^Config:/{sub(/^Config:[[:space:]]*/,""); print; exit}' "$REPORT_FILE" | tr -d '\r')
+          SIGNING_STORE=$(awk '/^Variant: debug$/{f=1;next} /^Variant: |^----------$/{if(f)exit} f && /^Store:/{sub(/^Store:[[:space:]]*/,""); print; exit}' "$REPORT_FILE" | tr -d '\r')
+          SIGNING_ALIAS=$(awk '/^Variant: debug$/{f=1;next} /^Variant: |^----------$/{if(f)exit} f && /^Alias:/{sub(/^Alias:[[:space:]]*/,""); print; exit}' "$REPORT_FILE" | tr -d '\r')
+          ACTUAL_SHA1=$(awk '/^Variant: debug$/{f=1;next} /^Variant: |^----------$/{if(f)exit} f && /^SHA1:/{sub(/^SHA1:[[:space:]]*/,""); print toupper($0); exit}' "$REPORT_FILE" | tr -d '\r')
+          ACTUAL_SHA256=$(awk '/^Variant: debug$/{f=1;next} /^Variant: |^----------$/{if(f)exit} f && /^SHA-256:/{sub(/^SHA-256:[[:space:]]*/,""); print toupper($0); exit}' "$REPORT_FILE" | tr -d '\r')
+
+          if [[ -z "$SIGNING_STORE" || ! -f "$SIGNING_STORE" ]]; then
+            echo "::error::Detected debug signing keystore '$SIGNING_STORE' does not exist."
+            exit 1
+          fi
+
+          if [[ ! "$ACTUAL_SHA1" =~ ^([0-9A-F]{2}:){19}[0-9A-F]{2}$ ]]; then
+            echo "::error::Failed to extract valid SHA-1 fingerprint from Gradle signingReport (got '$ACTUAL_SHA1')."
+            exit 1
+          fi
+
+          if [[ ! "$ACTUAL_SHA256" =~ ^([0-9A-F]{2}:){31}[0-9A-F]{2}$ ]]; then
+            echo "::error::Failed to extract valid SHA-256 fingerprint from Gradle signingReport (got '$ACTUAL_SHA256')."
+            exit 1
+          fi
+
+          # Cross-check with keytool when standard debugConfig or CI STORE_PASSWORD env is available (no passwords logged)
+          KEYTOOL_VERIFIED="signingReport"
+          if [[ "$SIGNING_CONFIG" == "debugConfig" ]]; then
+            export KS_CHECK_PASS="android"
+          elif [[ -n "${STORE_PASSWORD:-}" ]]; then
+            export KS_CHECK_PASS="${STORE_PASSWORD}"
+          else
+            export KS_CHECK_PASS=""
+          fi
+
+          if [[ -n "$KS_CHECK_PASS" ]]; then
+            KEYTOOL_OUT=$(keytool -list -v -keystore "$SIGNING_STORE" -alias "$SIGNING_ALIAS" -storepass:env KS_CHECK_PASS 2>/dev/null || true)
+            unset KS_CHECK_PASS
+            KT_SHA1=$(printf '%s\n' "$KEYTOOL_OUT" | sed -nE 's/^[[:space:]]*SHA1:[[:space:]]*([0-9A-Fa-f:]+).*/\1/p' | head -n1 | tr '[:lower:]' '[:upper:]')
+            KT_SHA256=$(printf '%s\n' "$KEYTOOL_OUT" | sed -nE 's/^[[:space:]]*SHA256:[[:space:]]*([0-9A-Fa-f:]+).*/\1/p' | head -n1 | tr '[:lower:]' '[:upper:]')
+            if [[ -n "$KT_SHA1" && "$KT_SHA1" != "$ACTUAL_SHA1" ]]; then
+              echo "::error::keytool SHA-1 ($KT_SHA1) disagrees with Gradle signingReport SHA-1 ($ACTUAL_SHA1)."
+              exit 1
+            fi
+            if [[ -n "$KT_SHA256" && "$KT_SHA256" != "$ACTUAL_SHA256" ]]; then
+              echo "::error::keytool SHA-256 ($KT_SHA256) disagrees with Gradle signingReport SHA-256 ($ACTUAL_SHA256)."
+              exit 1
+            fi
+            if [[ -n "$KT_SHA1" && -n "$KT_SHA256" ]]; then
+              KEYTOOL_VERIFIED="Gradle signingReport + keytool"
             fi
           else
-            echo "Using existing debug.keystore."
+            unset KS_CHECK_PASS
           fi
+
+          echo "============================================================"
+          echo "APK SIGNING KEYSTORE DETAILS"
+          echo "============================================================"
+          echo "Keystore source : ${{ steps.prepare_keystore.outputs.keystore_source }}"
+          echo "Signing config  : $SIGNING_CONFIG"
+          echo "Keystore file   : $(basename "$SIGNING_STORE")"
+          echo "Key alias       : $SIGNING_ALIAS"
+          echo "Extractor       : $KEYTOOL_VERIFIED"
+          echo ""
+          echo "============================================================"
+          echo "COPY-FRIENDLY SHA-1 FINGERPRINT"
+          echo "============================================================"
+          echo "$ACTUAL_SHA1"
+          echo "============================================================"
+          echo ""
+          echo "============================================================"
+          echo "COPY-FRIENDLY SHA-256 FINGERPRINT"
+          echo "============================================================"
+          echo "$ACTUAL_SHA256"
+          echo "============================================================"
+
+          # Verify against expected Firebase Console Android OAuth configuration in app/google-services.json
+          APP_ID=$(sed -nE 's/^[[:space:]]*applicationId[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts | head -n1)
+          OAUTH_CHECK=$(python3 - "$APP_ID" "$ACTUAL_SHA1" <<'PY'
+          import json, os, sys
+
+          app_id = sys.argv[1]
+          actual_sha1_colon = sys.argv[2].strip().upper()
+          actual_sha1_hex = actual_sha1_colon.replace(":", "").lower()
+
+          gs_path = "app/google-services.json"
+          if not os.path.exists(gs_path):
+              print("STATUS=MISSING_CONFIG")
+              print("EXPECTED_COLONS=none (app/google-services.json missing)")
+              print("EXPECTED_COUNT=0")
+              sys.exit(0)
+
+          with open(gs_path, "r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          expected_hashes = []
+          for client in data.get("client", []):
+              pkg = client.get("client_info", {}).get("android_client_info", {}).get("package_name")
+              if pkg != app_id:
+                  continue
+              for oauth in client.get("oauth_client", []):
+                  if oauth.get("client_type") == 1:
+                      ainfo = oauth.get("android_info", {})
+                      if ainfo.get("package_name") == app_id and ainfo.get("certificate_hash"):
+                          expected_hashes.append(ainfo["certificate_hash"].strip().lower())
+
+          def fmt_colon(h):
+              h_up = h.upper()
+              return ":".join(h_up[i:i+2] for i in range(0, len(h_up), 2)) if len(h_up) == 40 else h_up
+
+          expected_colons = [fmt_colon(h) for h in expected_hashes]
+          if not expected_hashes:
+              status = "MISSING_EXPECTED_HASH"
+          elif actual_sha1_hex in expected_hashes:
+              status = "MATCH"
+          else:
+              status = "MISMATCH"
+
+          print(f"STATUS={status}")
+          print(f"EXPECTED_COLONS={', '.join(expected_colons) if expected_colons else 'none'}")
+          print(f"EXPECTED_COUNT={len(expected_hashes)}")
+          PY
+          )
+
+          OAUTH_STATUS=$(printf '%s\n' "$OAUTH_CHECK" | sed -nE 's/^STATUS=(.*)/\1/p' | head -n1)
+          EXPECTED_SHA1=$(printf '%s\n' "$OAUTH_CHECK" | sed -nE 's/^EXPECTED_COLONS=(.*)/\1/p' | head -n1)
+
+          if [[ "$OAUTH_STATUS" == "MATCH" ]]; then
+            echo "Firebase OAuth verification PASSED for package '$APP_ID': actual SHA-1 matches registered certificate_hash ($EXPECTED_SHA1)."
+          else
+            echo "::warning::Firebase Android OAuth SHA-1 mismatch/missing for '$APP_ID' (status=$OAUTH_STATUS). Actual SHA-1: $ACTUAL_SHA1 | Expected SHA-1 in app/google-services.json: $EXPECTED_SHA1 | Actual SHA-256: $ACTUAL_SHA256"
+          fi
+
+          {
+            echo "signing_config=$SIGNING_CONFIG"
+            echo "signing_store=$(basename "$SIGNING_STORE")"
+            echo "signing_alias=$SIGNING_ALIAS"
+            echo "extractor=$KEYTOOL_VERIFIED"
+            echo "sha1=$ACTUAL_SHA1"
+            echo "sha256=$ACTUAL_SHA256"
+            echo "app_id=$APP_ID"
+            echo "oauth_status=$OAUTH_STATUS"
+            echo "expected_sha1=$EXPECTED_SHA1"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Run unit tests
         shell: bash
@@ -261,27 +409,68 @@ jobs:
           fi
 
           APK_SIZE_BYTES=$(wc -c < "$APK_PATH")
-          APK_SHA256=$(sha256sum "$APK_PATH" | awk '{print $1}')
+          APK_FILE_SHA256=$(sha256sum "$APK_PATH" | awk '{print $1}')
 
           echo "Verified Debug APK: $APK_PATH (${APK_SIZE_BYTES} bytes)"
-          echo "SHA-256: $APK_SHA256"
+          echo "APK File SHA-256: $APK_FILE_SHA256"
+
+          EXPECTED_KS_SHA1="${{ steps.signing_fingerprints.outputs.sha1 }}"
+          EXPECTED_KS_SHA256="${{ steps.signing_fingerprints.outputs.sha256 }}"
+          EXPECTED_KS_SHA1_HEX=$(printf '%s' "$EXPECTED_KS_SHA1" | tr -d ':' | tr '[:upper:]' '[:lower:]')
+          EXPECTED_KS_SHA256_HEX=$(printf '%s' "$EXPECTED_KS_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]')
 
           APKSIGNER=$(find "${ANDROID_SDK_ROOT}/build-tools" -maxdepth 2 -type f -name "apksigner" 2>/dev/null | sort -V | tail -n1 || true)
+          APK_SIGNING_STATUS="UNVERIFIED (apksigner binary unavailable)"
           if [[ -n "$APKSIGNER" && -x "$APKSIGNER" ]]; then
-            "$APKSIGNER" verify --print-certs "$APK_PATH"
+            CERT_OUT=$("$APKSIGNER" verify --print-certs "$APK_PATH")
+            printf '%s\n' "$CERT_OUT"
+            APK_CERT_SHA1=$(printf '%s\n' "$CERT_OUT" | sed -nE 's/.*SHA-1 digest:[[:space:]]*([0-9A-Fa-f]+).*/\1/p' | head -n1 | tr '[:upper:]' '[:lower:]')
+            APK_CERT_SHA256=$(printf '%s\n' "$CERT_OUT" | sed -nE 's/.*SHA-256 digest:[[:space:]]*([0-9A-Fa-f]+).*/\1/p' | head -n1 | tr '[:upper:]' '[:lower:]')
+
+            if [[ -z "$APK_CERT_SHA1" || "$APK_CERT_SHA1" != "$EXPECTED_KS_SHA1_HEX" ]]; then
+              echo "::error::Built APK SHA-1 ($APK_CERT_SHA1) does not match signing keystore SHA-1 ($EXPECTED_KS_SHA1_HEX)."
+              exit 1
+            fi
+            if [[ -z "$APK_CERT_SHA256" || "$APK_CERT_SHA256" != "$EXPECTED_KS_SHA256_HEX" ]]; then
+              echo "::error::Built APK SHA-256 ($APK_CERT_SHA256) does not match signing keystore SHA-256 ($EXPECTED_KS_SHA256_HEX)."
+              exit 1
+            fi
+            APK_SIGNING_STATUS="VERIFIED (apksigner passed; APK matches keystore SHA-1 & SHA-256)"
           else
             echo "::warning::apksigner binary not found in ${ANDROID_SDK_ROOT}/build-tools; skipping apksigner certificate check."
           fi
 
+          OAUTH_STATUS="${{ steps.signing_fingerprints.outputs.oauth_status }}"
+          EXPECTED_OAUTH_SHA1="${{ steps.signing_fingerprints.outputs.expected_sha1 }}"
+
           echo "apk_path=$APK_PATH" >> "$GITHUB_OUTPUT"
+          echo "apk_signing_status=$APK_SIGNING_STATUS" >> "$GITHUB_OUTPUT"
 
           {
-            echo "## Android CI Build Summary"
+            echo "## Android CI Build & Signing Summary"
             echo "- **JDK**: Temurin ${{ steps.project_config.outputs.java_version }}"
             echo "- **AGP / Kotlin**: \`${{ steps.project_config.outputs.agp_version }}\` / \`${{ steps.project_config.outputs.kotlin_version }}\`"
             echo "- **Unit Tests**: \`:app:testDebugUnitTest\` passed"
             echo "- **Debug APK**: \`$APK_PATH\` (${APK_SIZE_BYTES} bytes)"
-            echo "- **SHA-256**: \`$APK_SHA256\`"
+            echo "- **APK File SHA-256**: \`$APK_FILE_SHA256\`"
+            echo "- **Keystore Source**: ${{ steps.prepare_keystore.outputs.keystore_source }} (\`${{ steps.signing_fingerprints.outputs.signing_store }}\`, config \`${{ steps.signing_fingerprints.outputs.signing_config }}\`, alias \`${{ steps.signing_fingerprints.outputs.signing_alias }}\`)"
+            echo "- **Fingerprint Extractor**: ${{ steps.signing_fingerprints.outputs.extractor }}"
+            echo "- **APK Signing Verification**: $APK_SIGNING_STATUS"
+            if [[ "$OAUTH_STATUS" == "MATCH" ]]; then
+              echo "- **Firebase OAuth Verification (\`${{ steps.signing_fingerprints.outputs.app_id }}\`)**: MATCHED (\`$EXPECTED_OAUTH_SHA1\` in \`app/google-services.json\`)"
+            else
+              echo "- **Firebase OAuth Verification (\`${{ steps.signing_fingerprints.outputs.app_id }}\`)**: WARNING — $OAUTH_STATUS (Actual SHA-1: \`$EXPECTED_KS_SHA1\` vs Expected in \`app/google-services.json\`: \`$EXPECTED_OAUTH_SHA1\`)"
+            fi
+            echo ""
+            echo "### SHA-1 Fingerprint"
+            echo "\`\`\`text"
+            echo "$EXPECTED_KS_SHA1"
+            echo "\`\`\`"
+            echo ""
+            echo "### SHA-256 Fingerprint"
+            echo "\`\`\`text"
+            echo "$EXPECTED_KS_SHA256"
+            echo "\`\`\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Debug APK artifact
