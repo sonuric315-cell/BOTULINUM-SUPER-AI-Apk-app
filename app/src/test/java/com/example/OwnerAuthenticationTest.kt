@@ -24,6 +24,7 @@ import com.example.security.OwnerAccessPolicy
 import com.example.security.classifyAuthFailure
 import com.example.security.findActivity
 import com.example.security.formatCancellationMessage
+import com.example.security.getInstalledSigningSha1
 import com.example.ui.screens.AuthGateScreen
 import com.example.ui.screens.UnauthorizedOwnerLockScreen
 import com.example.ui.theme.BotulinumTheme
@@ -156,6 +157,21 @@ class OwnerAuthenticationTest {
         assertEquals("User dismissed bottom sheet", (cancel as AuthFailureKind.Cancelled).diagnostic)
         assertTrue(formatCancellationMessage("16: [28444] Developer console is not set up correctly").contains("28444"))
         assertTrue(formatCancellationMessage("").contains("Alternate One-Tap Sign-In"))
+
+        val reauthMsg = formatCancellationMessage(
+            diagnostic = "[16] Account reauth failed.",
+            installedSha1 = "30:B7:4D:B3:80:8D:1A:E6:BA:B5:3E:0B:1D:7F:25:23:D4:C2:4E:79"
+        )
+        assertTrue(reauthMsg.contains("[16] Account reauth failed."))
+        assertTrue(reauthMsg.contains("Installed APK SHA-1: 30:B7:4D:B3:80:8D:1A:E6:BA:B5:3E:0B:1D:7F:25:23:D4:C2:4E:79"))
+        assertTrue(reauthMsg.contains("Firebase Console"))
+
+        // Safe execution under Robolectric context (may return null in test APK without APK signatures)
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val extractedSha1 = getInstalledSigningSha1(context)
+        if (extractedSha1 != null) {
+            assertTrue(extractedSha1.matches(Regex("([0-9A-F]{2}:){19}[0-9A-F]{2}")))
+        }
 
         val noCred = classifyAuthFailure(NoCredentialException("No credentials available"))
         assertTrue(noCred is AuthFailureKind.NoCredential)

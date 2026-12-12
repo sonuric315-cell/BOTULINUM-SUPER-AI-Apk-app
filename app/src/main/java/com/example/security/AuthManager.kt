@@ -4,7 +4,10 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.MutableContextWrapper
+import android.content.pm.PackageManager
+import android.os.Build
 import android.util.Log
+import java.security.MessageDigest
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
@@ -54,15 +57,51 @@ fun extractCancellationDiagnostic(error: GetCredentialCancellationException): St
     return error.message?.trim().orEmpty()
 }
 
-fun formatCancellationMessage(diagnostic: String): String {
+fun getInstalledSigningSha1(context: Context): String? = try {
+    val certBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val pkgInfo = context.packageManager.getPackageInfo(
+            context.packageName,
+            PackageManager.GET_SIGNING_CERTIFICATES
+        )
+        val signingInfo = pkgInfo.signingInfo
+        signingInfo?.apkContentsSigners?.firstOrNull()?.toByteArray()
+            ?: signingInfo?.signingCertificateHistory?.firstOrNull()?.toByteArray()
+    } else {
+        @Suppress("DEPRECATION")
+        val pkgInfo = context.packageManager.getPackageInfo(
+            context.packageName,
+            PackageManager.GET_SIGNATURES
+        )
+        @Suppress("DEPRECATION")
+        pkgInfo.signatures?.firstOrNull()?.toByteArray()
+    }
+    certBytes?.let { bytes ->
+        MessageDigest.getInstance("SHA-1")
+            .digest(bytes)
+            .joinToString(":") { "%02X".format(it) }
+    }
+} catch (_: Exception) {
+    null
+}
+
+fun formatCancellationMessage(diagnostic: String, installedSha1: String? = null): String {
     val clean = diagnostic.trim()
     val isGenericCancel = clean.isBlank() ||
         clean.equals("activity is cancelled by the user.", ignoreCase = true) ||
         clean.equals("activity is cancelled by the user", ignoreCase = true)
-    return if (isGenericCancel) {
-        "Google Sign-In was cancelled before selecting an account. Tap Sign in again, try Alternate One-Tap Sign-In below, or verify that this APK uses the registered debug signing key (SHA-1) and Play Services sign-in prompts are enabled."
-    } else {
-        "Google Sign-In cancelled ($clean). Try Alternate Google One-Tap Sign-In below, verify Google Play Services / background popup permissions, or ensure this build's SHA-1 matches Firebase OAuth."
+    val isReauth16 = clean.contains("[16]") || clean.contains("reauth", ignoreCase = true)
+    val shaSuffix = if (!installedSha1.isNullOrBlank()) " Installed APK SHA-1: $installedSha1." else ""
+
+    return when {
+        isReauth16 -> {
+            "Google Play Services rejected sign-in ($clean).$shaSuffix Verify this exact SHA-1 is added in Firebase Console → Project Settings → com.aistudio.botulinum.qxkmvz (or rebuild with the registered keystore), and confirm your device Google Account has no pending sign-in/re-verification prompt."
+        }
+        isGenericCancel -> {
+            "Google Sign-In was cancelled before selecting an account.$shaSuffix Tap Sign in again, try Alternate One-Tap Sign-In below, or verify that Play Services sign-in prompts are enabled."
+        }
+        else -> {
+            "Google Sign-In cancelled ($clean).$shaSuffix Try Alternate Google One-Tap Sign-In below, verify Google Play Services / background popup permissions, or confirm this build's SHA-1 matches Firebase OAuth."
+        }
     }
 }
 

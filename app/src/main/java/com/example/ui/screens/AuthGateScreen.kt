@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Lock
@@ -57,6 +58,7 @@ import coil.request.ImageRequest
 import com.example.R
 import com.example.security.attemptAutoSignIn
 import com.example.security.formatCancellationMessage
+import com.example.security.getInstalledSigningSha1
 import com.example.security.onGoogleOneTapClicked
 import com.example.security.onGoogleSignInClicked
 
@@ -68,6 +70,7 @@ fun AuthGateScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
+    val installedSha1 = remember(context) { getInstalledSigningSha1(context) }
 
     var isLoading by remember { mutableStateOf(false) }
     var checkingAuto by remember(allowAutoSignIn) { mutableStateOf(allowAutoSignIn) }
@@ -198,12 +201,14 @@ fun AuthGateScreen(
                         .fillMaxWidth()
                         .testTag("auth_error_banner")
                 ) {
-                    Text(
-                        text = errorMessage.orEmpty(),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.padding(12.dp)
-                    )
+                    SelectionContainer {
+                        Text(
+                            text = errorMessage.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
                 }
             }
 
@@ -225,7 +230,7 @@ fun AuthGateScreen(
                         scope = scope,
                         onAuthCancelled = { diagnostic ->
                             isLoading = false
-                            errorMessage = formatCancellationMessage(diagnostic)
+                            errorMessage = formatCancellationMessage(diagnostic, installedSha1)
                         }
                     )
                 },
@@ -275,7 +280,7 @@ fun AuthGateScreen(
                         scope = scope,
                         onAuthCancelled = { diagnostic ->
                             isLoading = false
-                            errorMessage = formatCancellationMessage(diagnostic)
+                            errorMessage = formatCancellationMessage(diagnostic, installedSha1)
                         }
                     )
                 },
