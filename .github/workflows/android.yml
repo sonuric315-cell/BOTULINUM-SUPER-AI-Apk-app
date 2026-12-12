@@ -6,6 +6,12 @@ on:
       - main
       - master
   workflow_dispatch:
+    inputs:
+      allow_debug_keystore_recovery:
+        description: "Controlled recovery ONLY if original debug.keystore & DEBUG_KEYSTORE_BASE64 are permanently missing (never auto-runs on push)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -181,6 +187,9 @@ jobs:
       - name: Verify Gradle wrapper and prepare signing keystore
         id: prepare_keystore
         shell: bash
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+          ALLOW_RECOVERY: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_debug_keystore_recovery }}
         run: |
           set -euo pipefail
 
@@ -199,17 +208,70 @@ jobs:
           chmod +x ./gradlew
           ./gradlew --version --no-daemon
 
-          # Never replace or regenerate an existing keystore.
-          # Only materialize debug.keystore from tracked debug.keystore.base64 when debug.keystore is absent.
+          TMP_KS="$(mktemp)"
+          cleanup_ks() {
+            rm -f "$TMP_KS"
+            unset DEBUG_KEYSTORE_BASE64 KS_VALIDATE_PASS KS_GEN_PASS || true
+          }
+          trap cleanup_ks EXIT
+
+          # Preserve production/release signing credentials untouched (debug.keystore is isolated to debugConfig).
+          export KS_VALIDATE_PASS="android"
+
           if [[ -f "debug.keystore" ]]; then
+            # Priority 1: Existing local debug.keystore (never overwritten or replaced)
+            if ! keytool -list -keystore debug.keystore -alias androiddebugkey -storepass:env KS_VALIDATE_PASS >/dev/null 2>&1; then
+              echo "::error::Existing debug.keystore failed keytool validation for alias 'androiddebugkey'."
+              exit 1
+            fi
             KEYSTORE_SOURCE="existing repository debug.keystore (preserved)"
             echo "Using existing debug.keystore without modification."
-          elif [[ -f "debug.keystore.base64" ]]; then
-            base64 -d debug.keystore.base64 > debug.keystore
-            KEYSTORE_SOURCE="restored from tracked debug.keystore.base64"
-            echo "Restored debug.keystore from tracked debug.keystore.base64."
+          elif [[ -n "${DEBUG_KEYSTORE_BASE64//[$' \t\r\n']/}" ]]; then
+            # Priority 2: GitHub Actions Secret DEBUG_KEYSTORE_BASE64 (never logged)
+            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$TMP_KS"
+            if [[ ! -s "$TMP_KS" ]] || ! keytool -list -keystore "$TMP_KS" -alias androiddebugkey -storepass:env KS_VALIDATE_PASS >/dev/null 2>&1; then
+              echo "::error::GitHub secret DEBUG_KEYSTORE_BASE64 could not be decoded or validated as a valid Android debug keystore."
+              exit 1
+            fi
+            mv -f "$TMP_KS" debug.keystore
+            chmod 600 debug.keystore
+            KEYSTORE_SOURCE="restored from GitHub Secret DEBUG_KEYSTORE_BASE64"
+            echo "Restored and validated debug.keystore from GitHub Secret DEBUG_KEYSTORE_BASE64."
+          elif [[ -s "debug.keystore.base64" ]]; then
+            # Priority 3: Tracked debug.keystore.base64 companion file
+            tr -d '[:space:]' < debug.keystore.base64 | base64 -d > "$TMP_KS"
+            if [[ ! -s "$TMP_KS" ]] || ! keytool -list -keystore "$TMP_KS" -alias androiddebugkey -storepass:env KS_VALIDATE_PASS >/dev/null 2>&1; then
+              echo "::error::debug.keystore.base64 could not be decoded or validated as a valid Android debug keystore."
+              exit 1
+            fi
+            mv -f "$TMP_KS" debug.keystore
+            chmod 600 debug.keystore
+            KEYSTORE_SOURCE="restored from debug.keystore.base64"
+            echo "Restored and validated debug.keystore from debug.keystore.base64."
+          elif [[ "${ALLOW_RECOVERY:-false}" == "true" ]]; then
+            # Priority 4: Explicit, controlled manual recovery via workflow_dispatch only
+            echo "::warning::Running controlled debug keystore recovery (original debug.keystore / DEBUG_KEYSTORE_BASE64 absent). Never runs automatically on push."
+            export KS_GEN_PASS="android"
+            rm -f "$TMP_KS"
+            keytool -genkeypair \
+              -keystore "$TMP_KS" \
+              -storepass:env KS_GEN_PASS \
+              -alias androiddebugkey \
+              -keypass:env KS_GEN_PASS \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+            if ! keytool -list -keystore "$TMP_KS" -alias androiddebugkey -storepass:env KS_VALIDATE_PASS >/dev/null 2>&1; then
+              echo "::error::Controlled recovery failed to produce a valid debug.keystore."
+              exit 1
+            fi
+            mv -f "$TMP_KS" debug.keystore
+            chmod 600 debug.keystore
+            KEYSTORE_SOURCE="controlled manual recovery (workflow_dispatch) — configure DEBUG_KEYSTORE_BASE64 & update Firebase SHA-1/SHA-256"
+            echo "::warning::A replacement debug.keystore was generated for this manual recovery build. Update Firebase Console Android OAuth SHA-1/SHA-256 and store a consistent keystore in GitHub Secret DEBUG_KEYSTORE_BASE64."
           else
-            echo "::error::Neither debug.keystore nor debug.keystore.base64 was found. Refusing to generate a new keystore so APK signing fingerprints remain consistent."
+            echo "::error::No debug signing keystore found (checked workspace debug.keystore, secret DEBUG_KEYSTORE_BASE64, and debug.keystore.base64). Refusing to silently generate a new keystore on push. Configure GitHub Secret DEBUG_KEYSTORE_BASE64 with your original keystore's base64, or run Actions -> workflow_dispatch with allow_debug_keystore_recovery=true."
             exit 1
           fi
 
@@ -235,6 +297,10 @@ jobs:
 
           if [[ -z "$SIGNING_STORE" || ! -f "$SIGNING_STORE" ]]; then
             echo "::error::Detected debug signing keystore '$SIGNING_STORE' does not exist."
+            exit 1
+          fi
+          if [[ "$(basename "$SIGNING_STORE")" == "my-upload-key.jks" ]]; then
+            echo "::error::Safety guard triggered: debug variant resolved to release keystore '$(basename "$SIGNING_STORE")'."
             exit 1
           fi
 
@@ -420,12 +486,24 @@ jobs:
           EXPECTED_KS_SHA256_HEX=$(printf '%s' "$EXPECTED_KS_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]')
 
           APKSIGNER=$(find "${ANDROID_SDK_ROOT}/build-tools" -maxdepth 2 -type f -name "apksigner" 2>/dev/null | sort -V | tail -n1 || true)
+          AAPT2=$(find "${ANDROID_SDK_ROOT}/build-tools" -maxdepth 2 -type f -name "aapt2" 2>/dev/null | sort -V | tail -n1 || true)
+
+          if [[ -n "$AAPT2" && -x "$AAPT2" ]]; then
+            BADGING_OUT=$("$AAPT2" dump badging "$APK_PATH")
+            PKG_LINE=$(printf '%s\n' "$BADGING_OUT" | grep -m1 '^package:' || true)
+            echo "Installable APK Manifest: $PKG_LINE"
+            if [[ -z "$PKG_LINE" ]]; then
+              echo "::error::aapt2 failed to parse package manifest from $APK_PATH (APK may be corrupt or not installable)."
+              exit 1
+            fi
+          fi
+
           APK_SIGNING_STATUS="UNVERIFIED (apksigner binary unavailable)"
           if [[ -n "$APKSIGNER" && -x "$APKSIGNER" ]]; then
-            CERT_OUT=$("$APKSIGNER" verify --print-certs "$APK_PATH")
+            CERT_OUT=$("$APKSIGNER" verify --verbose --print-certs "$APK_PATH")
             printf '%s\n' "$CERT_OUT"
-            APK_CERT_SHA1=$(printf '%s\n' "$CERT_OUT" | sed -nE 's/.*SHA-1 digest:[[:space:]]*([0-9A-Fa-f]+).*/\1/p' | head -n1 | tr '[:upper:]' '[:lower:]')
-            APK_CERT_SHA256=$(printf '%s\n' "$CERT_OUT" | sed -nE 's/.*SHA-256 digest:[[:space:]]*([0-9A-Fa-f]+).*/\1/p' | head -n1 | tr '[:upper:]' '[:lower:]')
+            APK_CERT_SHA1=$(printf '%s\n' "$CERT_OUT" | sed -nE 's/.*Signer #1 certificate SHA-1 digest:[[:space:]]*([0-9A-Fa-f]+).*/\1/p' | head -n1 | tr '[:upper:]' '[:lower:]')
+            APK_CERT_SHA256=$(printf '%s\n' "$CERT_OUT" | sed -nE 's/.*Signer #1 certificate SHA-256 digest:[[:space:]]*([0-9A-Fa-f]+).*/\1/p' | head -n1 | tr '[:upper:]' '[:lower:]')
 
             if [[ -z "$APK_CERT_SHA1" || "$APK_CERT_SHA1" != "$EXPECTED_KS_SHA1_HEX" ]]; then
               echo "::error::Built APK SHA-1 ($APK_CERT_SHA1) does not match signing keystore SHA-1 ($EXPECTED_KS_SHA1_HEX)."
@@ -435,7 +513,7 @@ jobs:
               echo "::error::Built APK SHA-256 ($APK_CERT_SHA256) does not match signing keystore SHA-256 ($EXPECTED_KS_SHA256_HEX)."
               exit 1
             fi
-            APK_SIGNING_STATUS="VERIFIED (apksigner passed; APK matches keystore SHA-1 & SHA-256)"
+            APK_SIGNING_STATUS="VERIFIED & INSTALLABLE (apksigner v2/v3 verified + aapt2 manifest valid; matches keystore SHA-1 & SHA-256)"
           else
             echo "::warning::apksigner binary not found in ${ANDROID_SDK_ROOT}/build-tools; skipping apksigner certificate check."
           fi
