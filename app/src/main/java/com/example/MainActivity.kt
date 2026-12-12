@@ -77,6 +77,8 @@ import com.example.data.local.PlatformPreferences
 import com.example.data.local.PreferencesStore
 import com.example.data.model.IntelligenceMode
 import com.example.domain.WorkspaceRoute
+import com.example.security.OwnerAccessDecision
+import com.example.security.OwnerAccessPolicy
 import com.example.security.authStateFlow
 import com.example.security.configureAppCheck
 import com.example.security.signOut
@@ -88,10 +90,10 @@ import com.example.ui.screens.RoadmapAcceptanceScreen
 import com.example.ui.screens.StudioWorkspaceScreen
 import com.example.ui.screens.SystemSecurityScreen
 import com.example.ui.screens.UnauthorizedOwnerLockScreen
+import com.example.ui.screens.VaultTransitionScreen
 import com.example.ui.theme.BotulinumTheme
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
-import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -103,47 +105,61 @@ class MainActivity : ComponentActivity() {
             val context = LocalContext.current
             val scope = rememberCoroutineScope()
             val prefsStore = remember(context) { PreferencesStore(context.applicationContext) }
-            val prefs by prefsStore.preferencesFlow.collectAsStateWithLifecycle(initialValue = PlatformPreferences())
+            val prefs by prefsStore.preferencesFlow.collectAsStateWithLifecycle(initialValue = null)
             val currentUser by remember { Firebase.auth.authStateFlow() }
                 .collectAsStateWithLifecycle(initialValue = Firebase.auth.currentUser)
             val credentialManager = remember(context) { CredentialManager.create(context) }
+            var suppressAutoSignIn by rememberSaveable { mutableStateOf(false) }
+
+            LaunchedEffect(currentUser?.uid) {
+                if (currentUser != null) {
+                    suppressAutoSignIn = false
+                }
+            }
+
+            val activePrefs = prefs ?: PlatformPreferences()
 
             BotulinumTheme(
-                darkTheme = prefs.darkTheme,
-                highContrast = prefs.highContrast,
-                textScale = prefs.textScale
+                darkTheme = activePrefs.darkTheme,
+                highContrast = activePrefs.highContrast,
+                textScale = activePrefs.textScale
             ) {
-                val user = currentUser
-                if (user == null) {
-                    AuthGateScreen(onAuthSuccess = {})
-                } else {
-                    LaunchedEffect(user.uid) {
-                        prefsStore.bindOwnerIfUnbound(user.uid, user.email.orEmpty())
+                when (val decision = OwnerAccessPolicy.evaluate(currentUser?.uid, currentUser?.email, prefs)) {
+                    OwnerAccessDecision.LoadingPreferences -> {
+                        VaultTransitionScreen("Verifying Owner Vault...")
                     }
-
-                    if (prefs.boundOwnerUid.isNotBlank() && prefs.boundOwnerUid != user.uid) {
+                    OwnerAccessDecision.Unauthenticated -> {
+                        AuthGateScreen(
+                            allowAutoSignIn = !suppressAutoSignIn,
+                            onAuthSuccess = { suppressAutoSignIn = false }
+                        )
+                    }
+                    is OwnerAccessDecision.NeedsInitialBinding -> {
+                        LaunchedEffect(decision.uid) {
+                            prefsStore.bindOwnerIfUnbound(decision.uid, decision.email)
+                        }
+                        VaultTransitionScreen("Binding Single-Owner Device Lock...")
+                    }
+                    is OwnerAccessDecision.UnauthorizedBlocked -> {
                         UnauthorizedOwnerLockScreen(
-                            boundEmail = prefs.boundOwnerEmail,
-                            attemptedEmail = user.email.orEmpty(),
+                            boundEmail = decision.boundOwnerEmail,
+                            attemptedEmail = decision.attemptedEmail,
                             onSignOut = {
+                                suppressAutoSignIn = true
                                 signOut(credentialManager = credentialManager, scope = scope)
-                            },
-                            onRebindDeviceOwner = {
-                                scope.launch {
-                                    prefsStore.resetOwnerBinding()
-                                    prefsStore.bindOwnerIfUnbound(user.uid, user.email.orEmpty())
-                                }
                             }
                         )
-                    } else {
-                        key(user.uid) {
+                    }
+                    is OwnerAccessDecision.AuthorizedOwner -> {
+                        key(decision.uid) {
                             val vm: BotulinumViewModel = viewModel(
-                                key = user.uid,
-                                factory = BotulinumViewModel.provideFactory(context, user.uid)
+                                key = decision.uid,
+                                factory = BotulinumViewModel.provideFactory(context, decision.uid)
                             )
                             BotulinumPlatformShell(
                                 viewModel = vm,
                                 onSignOut = {
+                                    suppressAutoSignIn = true
                                     signOut(credentialManager = credentialManager, scope = scope)
                                 }
                             )

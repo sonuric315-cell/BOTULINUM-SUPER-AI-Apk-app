@@ -60,6 +60,7 @@ import com.example.security.onGoogleSignInClicked
 
 @Composable
 fun AuthGateScreen(
+    allowAutoSignIn: Boolean = true,
     onAuthSuccess: () -> Unit
 ) {
     val context = LocalContext.current
@@ -67,10 +68,14 @@ fun AuthGateScreen(
     val credentialManager = remember(context) { CredentialManager.create(context) }
 
     var isLoading by remember { mutableStateOf(false) }
-    var checkingAuto by remember { mutableStateOf(true) }
+    var checkingAuto by remember(allowAutoSignIn) { mutableStateOf(allowAutoSignIn) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(allowAutoSignIn) {
+        if (!allowAutoSignIn) {
+            checkingAuto = false
+            return@LaunchedEffect
+        }
         withFrameNanos { }
         attemptAutoSignIn(
             context = context,
@@ -252,14 +257,41 @@ fun AuthGateScreen(
 }
 
 @Composable
+fun VaultTransitionScreen(
+    message: String
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .safeDrawingPadding()
+            .padding(24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            CircularProgressIndicator(
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(36.dp)
+            )
+            Text(
+                text = message,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+        }
+    }
+}
+
+@Composable
 fun UnauthorizedOwnerLockScreen(
     boundEmail: String,
     attemptedEmail: String,
-    onSignOut: () -> Unit,
-    onRebindDeviceOwner: () -> Unit
+    onSignOut: () -> Unit
 ) {
-    var confirmRebind by remember { mutableStateOf(false) }
-
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -275,6 +307,7 @@ fun UnauthorizedOwnerLockScreen(
                 .widthIn(max = 500.dp)
                 .fillMaxWidth()
                 .border(1.dp, MaterialTheme.colorScheme.error, RoundedCornerShape(20.dp))
+                .testTag("unauthorized_owner_lock_card")
         ) {
             Column(
                 modifier = Modifier.padding(22.dp),
@@ -299,6 +332,12 @@ fun UnauthorizedOwnerLockScreen(
                     color = MaterialTheme.colorScheme.onSurface,
                     textAlign = TextAlign.Center
                 )
+                Text(
+                    text = "Access is strictly denied for non-owner accounts. Sign out and authenticate with the registered owner Google account.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
                 Button(
                     onClick = onSignOut,
                     modifier = Modifier
@@ -307,32 +346,6 @@ fun UnauthorizedOwnerLockScreen(
                         .testTag("lock_sign_out_button")
                 ) {
                     Text("Sign Out & Switch to Owner Account")
-                }
-                if (!confirmRebind) {
-                    OutlinedButton(
-                        onClick = { confirmRebind = true },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                    ) {
-                        Text("Transfer Local Device Binding")
-                    }
-                } else {
-                    Text(
-                        text = "Confirm: Transferring local device binding keeps your cloud data isolated per UID in Firestore.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center
-                    )
-                    OutlinedButton(
-                        onClick = onRebindDeviceOwner,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("confirm_rebind_button")
-                    ) {
-                        Text("Confirm Owner Transfer")
-                    }
                 }
             }
         }
