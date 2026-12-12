@@ -1,0 +1,246 @@
+name: Android CI - Test & Build Debug APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
+jobs:
+  build_and_test:
+    name: Unit Tests & Debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect Android Gradle project configuration
+        id: project_config
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "=== Detecting Repository & Gradle Configuration ==="
+
+          if [[ -f "settings.gradle.kts" ]]; then
+            SETTINGS_FILE="settings.gradle.kts"
+          elif [[ -f "settings.gradle" ]]; then
+            SETTINGS_FILE="settings.gradle"
+          else
+            echo "::error::Neither settings.gradle.kts nor settings.gradle was found at repository root."
+            exit 1
+          fi
+
+          if [[ -f "app/build.gradle.kts" ]]; then
+            APP_BUILD_FILE="app/build.gradle.kts"
+          elif [[ -f "app/build.gradle" ]]; then
+            APP_BUILD_FILE="app/build.gradle"
+          else
+            echo "::error::Neither app/build.gradle.kts nor app/build.gradle was found."
+            exit 1
+          fi
+
+          if [[ ! -f "gradlew" || ! -f "gradle/wrapper/gradle-wrapper.properties" || ! -f "gradle/wrapper/gradle-wrapper.jar" ]]; then
+            echo "::error::Gradle wrapper files (gradlew / gradle/wrapper/*) are incomplete or missing."
+            exit 1
+          fi
+
+          GRADLE_DIST=$(grep -E '^distributionUrl=' gradle/wrapper/gradle-wrapper.properties | cut -d'=' -f2- | tr -d '\r')
+          AGP_VERSION=$(grep -E '^agp\s*=' gradle/libs.versions.toml 2>/dev/null | head -n1 | sed -E 's/.*=\s*"([^"]+)".*/\1/' || echo "unknown")
+          KOTLIN_VERSION=$(grep -E '^kotlin\s*=' gradle/libs.versions.toml 2>/dev/null | head -n1 | sed -E 's/.*=\s*"([^"]+)".*/\1/' || echo "unknown")
+          COMPILE_SDK=$(grep -E 'compileSdk' "$APP_BUILD_FILE" | head -n1 | xargs || echo "unknown")
+          MIN_SDK=$(grep -E 'minSdk' "$APP_BUILD_FILE" | head -n1 | xargs || echo "unknown")
+          TARGET_SDK=$(grep -E 'targetSdk' "$APP_BUILD_FILE" | head -n1 | xargs || echo "unknown")
+          SOURCE_COMPAT=$(grep -E 'sourceCompatibility' "$APP_BUILD_FILE" | head -n1 | xargs || echo "VERSION_11")
+
+          # AGP 9.x and Gradle 9.x require JDK 17+ at runtime (Temurin 21 LTS is verified for AGP 9.1.1 / Gradle 9.3.1 / SDK 36),
+          # while sourceCompatibility/targetCompatibility remain JavaVersion.VERSION_11 as configured in app/build.gradle.kts.
+          REQUIRED_JAVA="21"
+          if [[ "$AGP_VERSION" =~ ^([0-9]+)\. ]]; then
+            AGP_MAJOR="${BASH_REMATCH[1]}"
+            if (( AGP_MAJOR < 8 )); then
+              REQUIRED_JAVA="17"
+            fi
+          fi
+
+          echo "Settings file      : $SETTINGS_FILE"
+          echo "App build file     : $APP_BUILD_FILE"
+          echo "Gradle distribution: $GRADLE_DIST"
+          echo "AGP version        : $AGP_VERSION"
+          echo "Kotlin version     : $KOTLIN_VERSION"
+          echo "compileSdk         : $COMPILE_SDK"
+          echo "minSdk / targetSdk : $MIN_SDK | $TARGET_SDK"
+          echo "Bytecode target    : $SOURCE_COMPAT"
+          echo "Selected build JDK : Temurin $REQUIRED_JAVA"
+
+          if [[ ! -f "app/google-services.json" ]]; then
+            echo "::warning::app/google-services.json not found; relying on MissingGoogleServicesStrategy.WARN passthrough."
+          else
+            echo "google-services    : app/google-services.json detected"
+          fi
+
+          if [[ ! -f ".env" && -f ".env.example" ]]; then
+            echo "Secrets config     : .env absent, Secrets Gradle Plugin will use .env.example defaults"
+          fi
+
+          {
+            echo "java_version=$REQUIRED_JAVA"
+            echo "agp_version=$AGP_VERSION"
+            echo "kotlin_version=$KOTLIN_VERSION"
+            echo "gradle_dist=$GRADLE_DIST"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Java JDK ${{ steps.project_config.outputs.java_version }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: ${{ steps.project_config.outputs.java_version }}
+
+      - name: Verify Android SDK and accept licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [[ -z "$SDK_ROOT" || ! -d "$SDK_ROOT" ]]; then
+            echo "::error::Android SDK directory not found via ANDROID_SDK_ROOT or ANDROID_HOME."
+            exit 1
+          fi
+
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+
+          SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -type f -name "sdkmanager" 2>/dev/null | sort -V | tail -n1 || true)
+          if [[ -n "$SDKMANAGER" && -x "$SDKMANAGER" ]]; then
+            set +o pipefail
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+            set -o pipefail
+            echo "Accepted Android SDK licenses using $SDKMANAGER"
+          else
+            echo "::warning::sdkmanager not found under $SDK_ROOT/cmdline-tools; pre-accepted runner licenses will be used."
+          fi
+
+      - name: Cache Robolectric & Maven artifacts
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-m2-robolectric-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-m2-robolectric-
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+
+      - name: Prepare Gradle wrapper and debug keystore
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          chmod +x ./gradlew
+          ./gradlew --version --no-daemon
+
+          # debug.keystore is listed in .gitignore; restore from tracked debug.keystore.base64 if absent
+          if [[ ! -f "debug.keystore" ]]; then
+            if [[ -f "debug.keystore.base64" ]]; then
+              base64 -d debug.keystore.base64 > debug.keystore
+              keytool -list -keystore debug.keystore -storepass android >/dev/null
+              echo "Restored debug.keystore from debug.keystore.base64."
+            else
+              echo "::warning::debug.keystore and debug.keystore.base64 not found; generating standard Android debug keystore."
+              keytool -genkeypair -v \
+                -keystore debug.keystore \
+                -storepass android \
+                -alias androiddebugkey \
+                -keypass android \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
+          else
+            echo "Using existing debug.keystore."
+          fi
+
+      - name: Run unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Upload unit test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: app/build/reports/tests/testDebugUnitTest/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Build Android Debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Verify Debug APK output and signature
+        id: verify_apk
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK_DIR="app/build/outputs/apk/debug"
+          if [[ ! -d "$APK_DIR" ]]; then
+            echo "::error::Expected APK output directory '$APK_DIR' does not exist."
+            exit 1
+          fi
+
+          APK_PATH=$(find "$APK_DIR" -maxdepth 1 -type f -name "*.apk" | sort | head -n1 || true)
+          if [[ -z "$APK_PATH" || ! -s "$APK_PATH" ]]; then
+            echo "::error::No non-empty Debug APK was generated in '$APK_DIR'."
+            ls -la "$APK_DIR" || true
+            exit 1
+          fi
+
+          APK_SIZE_BYTES=$(wc -c < "$APK_PATH")
+          APK_SHA256=$(sha256sum "$APK_PATH" | awk '{print $1}')
+
+          echo "Verified Debug APK: $APK_PATH (${APK_SIZE_BYTES} bytes)"
+          echo "SHA-256: $APK_SHA256"
+
+          APKSIGNER=$(find "${ANDROID_SDK_ROOT}/build-tools" -maxdepth 2 -type f -name "apksigner" 2>/dev/null | sort -V | tail -n1 || true)
+          if [[ -n "$APKSIGNER" && -x "$APKSIGNER" ]]; then
+            "$APKSIGNER" verify --print-certs "$APK_PATH"
+          else
+            echo "::warning::apksigner binary not found in ${ANDROID_SDK_ROOT}/build-tools; skipping apksigner certificate check."
+          fi
+
+          echo "apk_path=$APK_PATH" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Android CI Build Summary"
+            echo "- **JDK**: Temurin ${{ steps.project_config.outputs.java_version }}"
+            echo "- **AGP / Kotlin**: \`${{ steps.project_config.outputs.agp_version }}\` / \`${{ steps.project_config.outputs.kotlin_version }}\`"
+            echo "- **Unit Tests**: \`:app:testDebugUnitTest\` passed"
+            echo "- **Debug APK**: \`$APK_PATH\` (${APK_SIZE_BYTES} bytes)"
+            echo "- **SHA-256**: \`$APK_SHA256\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: ${{ steps.verify_apk.outputs.apk_path }}
+          if-no-files-found: error
+          retention-days: 30
