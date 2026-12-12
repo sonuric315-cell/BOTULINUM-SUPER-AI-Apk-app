@@ -1,0 +1,152 @@
+{
+  "entities": {
+    "OwnerProfile": {
+      "title": "OwnerProfile",
+      "description": "Single-owner identity and bound device profile for Botulinum AI.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Authenticated Google UID of the owner." },
+        "email": { "type": "string", "description": "Owner email address." },
+        "displayName": { "type": "string", "description": "Owner display name." },
+        "boundDeviceId": { "type": "string", "description": "Primary bound device identifier." },
+        "boundDeviceName": { "type": "string", "description": "Human-readable bound device model." },
+        "intelligenceMode": { "type": "string", "enum": ["ONLINE", "OFFLINE", "HYBRID"] },
+        "preferredLanguage": { "type": "string", "enum": ["ENGLISH", "BENGALI", "MULTILINGUAL"] },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": ["userId", "email", "displayName", "boundDeviceId", "boundDeviceName", "intelligenceMode", "preferredLanguage", "createdAt", "updatedAt"]
+    },
+    "MemoryRecord": {
+      "title": "MemoryRecord",
+      "description": "Persistent typed memory record (short-term, long-term, episodic, semantic, procedural, project, preference).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "content": { "type": "string" },
+        "memoryType": { "type": "string", "enum": ["SHORT_TERM", "LONG_TERM", "EPISODIC", "SEMANTIC", "PROCEDURAL", "PROJECT", "PREFERENCE"] },
+        "tags": { "type": "array" },
+        "confidence": { "type": "number" },
+        "version": { "type": "integer" },
+        "source": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "content", "memoryType", "tags", "confidence", "version", "source", "createdAt", "updatedAt"]
+    },
+    "KnowledgeDoc": {
+      "title": "KnowledgeDoc",
+      "description": "Indexed knowledge document chunk with provenance trust score and extracted entities.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "content": { "type": "string" },
+        "category": { "type": "string" },
+        "sourceType": { "type": "string", "enum": ["NOTE", "DOCUMENT", "WEB_RESEARCH", "OCR", "TRANSCRIPT", "GRAPH_FACT"] },
+        "trustScore": { "type": "number" },
+        "entities": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "content", "category", "sourceType", "trustScore", "entities", "createdAt", "updatedAt"]
+    },
+    "TaskRecord": {
+      "title": "TaskRecord",
+      "description": "Personal task, project item, or delegated multi-agent subtask.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "status": { "type": "string", "enum": ["PENDING", "IN_PROGRESS", "AWAITING_APPROVAL", "COMPLETED", "FAILED", "CANCELLED"] },
+        "priority": { "type": "string", "enum": ["LOW", "MEDIUM", "HIGH", "CRITICAL"] },
+        "assignedAgent": { "type": "string" },
+        "projectTag": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "description", "status", "priority", "assignedAgent", "projectTag", "createdAt", "updatedAt"]
+    },
+    "WorkflowRecord": {
+      "title": "WorkflowRecord",
+      "description": "Owner-controlled automation workflow blueprint.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "triggerType": { "type": "string", "enum": ["MANUAL", "SCHEDULED", "EVENT"] },
+        "stepsSummary": { "type": "string" },
+        "requiresApproval": { "type": "boolean" },
+        "enabled": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "name", "description", "triggerType", "stepsSummary", "requiresApproval", "enabled", "createdAt", "updatedAt"]
+    },
+    "AuditLogRecord": {
+      "title": "AuditLogRecord",
+      "description": "Immutable security, approval, AI call, and sync audit event.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "category": { "type": "string", "enum": ["AUTH", "SECURITY", "AI_CALL", "MEMORY", "APPROVAL", "SYNC", "SYSTEM"] },
+        "action": { "type": "string" },
+        "actor": { "type": "string" },
+        "riskLevel": { "type": "string", "enum": ["LOW", "MEDIUM", "HIGH", "CRITICAL"] },
+        "status": { "type": "string", "enum": ["LOGGED", "APPROVED", "REJECTED", "BLOCKED", "FAILED"] },
+        "details": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "category", "action", "actor", "riskLevel", "status", "details", "createdAt"]
+    },
+    "ConversationRecord": {
+      "title": "ConversationRecord",
+      "description": "Saved conversation summary and project grouping.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "projectTag": { "type": "string" },
+        "summary": { "type": "string" },
+        "messageCount": { "type": "integer" },
+        "lastMode": { "type": "string", "enum": ["ONLINE", "OFFLINE", "HYBRID"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "projectTag", "summary", "messageCount", "lastMode", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/OwnerProfile" },
+      "description": "Owner profile and device-binding metadata."
+    },
+    "/users/{userId}/memories/{memoryId}": {
+      "schema": { "$ref": "#/entities/MemoryRecord" },
+      "description": "Owner long-term and typed memories."
+    },
+    "/users/{userId}/knowledge/{docId}": {
+      "schema": { "$ref": "#/entities/KnowledgeDoc" },
+      "description": "Owner knowledge base and RAG chunks."
+    },
+    "/users/{userId}/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/TaskRecord" },
+      "description": "Owner tasks and multi-agent subtasks."
+    },
+    "/users/{userId}/workflows/{workflowId}": {
+      "schema": { "$ref": "#/entities/WorkflowRecord" },
+      "description": "Owner automation workflows."
+    },
+    "/users/{userId}/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLogRecord" },
+      "description": "Immutable security and execution audit logs."
+    },
+    "/users/{userId}/conversations/{convId}": {
+      "schema": { "$ref": "#/entities/ConversationRecord" },
+      "description": "Owner conversation summaries."
+    }
+  }
+}

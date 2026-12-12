@@ -1,0 +1,240 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: Default Deny Everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Shared Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    // --- Entity Validation Helpers ---
+
+    function isValidOwnerProfile(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.email is string && data.email.size() <= 200 &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+             data.boundDeviceId is string && data.boundDeviceId.size() >= 1 && data.boundDeviceId.size() <= 128 &&
+             data.boundDeviceName is string && data.boundDeviceName.size() >= 1 && data.boundDeviceName.size() <= 120 &&
+             data.intelligenceMode in ['ONLINE', 'OFFLINE', 'HYBRID'] &&
+             data.preferredLanguage in ['ENGLISH', 'BENGALI', 'MULTILINGUAL'] &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidMemoryRecord(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+             data.content is string && data.content.size() >= 1 && data.content.size() <= 8000 &&
+             data.memoryType in ['SHORT_TERM', 'LONG_TERM', 'EPISODIC', 'SEMANTIC', 'PROCEDURAL', 'PROJECT', 'PREFERENCE'] &&
+             data.tags is list && data.tags.size() <= 10 &&
+             (data.tags.size() == 0 || (data.tags[0] is string && data.tags[0].size() <= 40)) &&
+             data.confidence is number && data.confidence >= 0.0 && data.confidence <= 1.0 &&
+             data.version is int && data.version >= 1 && data.version <= 100000 &&
+             data.source is string && data.source.size() >= 1 && data.source.size() <= 120 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidKnowledgeDoc(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+             data.content is string && data.content.size() >= 1 && data.content.size() <= 20000 &&
+             data.category is string && data.category.size() >= 1 && data.category.size() <= 80 &&
+             data.sourceType in ['NOTE', 'DOCUMENT', 'WEB_RESEARCH', 'OCR', 'TRANSCRIPT', 'GRAPH_FACT'] &&
+             data.trustScore is number && data.trustScore >= 0.0 && data.trustScore <= 1.0 &&
+             data.entities is list && data.entities.size() <= 20 &&
+             (data.entities.size() == 0 || (data.entities[0] is string && data.entities[0].size() <= 80)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidTaskRecord(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+             data.description is string && data.description.size() <= 4000 &&
+             data.status in ['PENDING', 'IN_PROGRESS', 'AWAITING_APPROVAL', 'COMPLETED', 'FAILED', 'CANCELLED'] &&
+             data.priority in ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'] &&
+             data.assignedAgent is string && data.assignedAgent.size() >= 1 && data.assignedAgent.size() <= 80 &&
+             data.projectTag is string && data.projectTag.size() <= 100 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidWorkflowRecord(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+             data.description is string && data.description.size() <= 2000 &&
+             data.triggerType in ['MANUAL', 'SCHEDULED', 'EVENT'] &&
+             data.stepsSummary is string && data.stepsSummary.size() >= 1 && data.stepsSummary.size() <= 4000 &&
+             data.requiresApproval is bool &&
+             data.enabled is bool &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidAuditLogRecord(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.category in ['AUTH', 'SECURITY', 'AI_CALL', 'MEMORY', 'APPROVAL', 'SYNC', 'SYSTEM'] &&
+             data.action is string && data.action.size() >= 1 && data.action.size() <= 200 &&
+             data.actor is string && data.actor.size() >= 1 && data.actor.size() <= 100 &&
+             data.riskLevel in ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'] &&
+             data.status in ['LOGGED', 'APPROVED', 'REJECTED', 'BLOCKED', 'FAILED'] &&
+             data.details is string && data.details.size() <= 2000 &&
+             isValidTimestamp(data.createdAt);
+    }
+
+    function isValidConversationRecord(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+             data.projectTag is string && data.projectTag.size() <= 100 &&
+             data.summary is string && data.summary.size() <= 4000 &&
+             data.messageCount is int && data.messageCount >= 0 && data.messageCount <= 100000 &&
+             data.lastMode in ['ONLINE', 'OFFLINE', 'HYBRID'] &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    // --- Collection Rules ---
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().keys().hasAll(['userId', 'email', 'displayName', 'boundDeviceId', 'boundDeviceName', 'intelligenceMode', 'preferredLanguage', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'email', 'displayName', 'boundDeviceId', 'boundDeviceName', 'intelligenceMode', 'preferredLanguage', 'createdAt', 'updatedAt']) &&
+                       isValidOwnerProfile(incoming(), userId);
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidOwnerProfile(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'boundDeviceId', 'boundDeviceName', 'intelligenceMode', 'preferredLanguage', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /memories/{memoryId} {
+        allow get: if isOwner(userId) && isValidId(memoryId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         isValidId(memoryId) &&
+                         incoming().keys().hasAll(['userId', 'title', 'content', 'memoryType', 'tags', 'confidence', 'version', 'source', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'title', 'content', 'memoryType', 'tags', 'confidence', 'version', 'source', 'createdAt', 'updatedAt']) &&
+                         isValidMemoryRecord(incoming(), userId);
+        allow update: if isOwner(userId) &&
+                         isValidId(memoryId) &&
+                         isValidMemoryRecord(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'memoryType', 'tags', 'confidence', 'version', 'source', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(memoryId);
+      }
+
+      match /knowledge/{docId} {
+        allow get: if isOwner(userId) && isValidId(docId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         isValidId(docId) &&
+                         incoming().keys().hasAll(['userId', 'title', 'content', 'category', 'sourceType', 'trustScore', 'entities', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'title', 'content', 'category', 'sourceType', 'trustScore', 'entities', 'createdAt', 'updatedAt']) &&
+                         isValidKnowledgeDoc(incoming(), userId);
+        allow update: if isOwner(userId) &&
+                         isValidId(docId) &&
+                         isValidKnowledgeDoc(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'category', 'sourceType', 'trustScore', 'entities', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(docId);
+      }
+
+      match /tasks/{taskId} {
+        allow get: if isOwner(userId) && isValidId(taskId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         isValidId(taskId) &&
+                         incoming().keys().hasAll(['userId', 'title', 'description', 'status', 'priority', 'assignedAgent', 'projectTag', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'title', 'description', 'status', 'priority', 'assignedAgent', 'projectTag', 'createdAt', 'updatedAt']) &&
+                         isValidTaskRecord(incoming(), userId);
+        allow update: if isOwner(userId) &&
+                         isValidId(taskId) &&
+                         isValidTaskRecord(incoming(), userId) &&
+                         !(existing().status in ['COMPLETED', 'CANCELLED']) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'status', 'priority', 'assignedAgent', 'projectTag', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(taskId);
+      }
+
+      match /workflows/{workflowId} {
+        allow get: if isOwner(userId) && isValidId(workflowId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         isValidId(workflowId) &&
+                         incoming().keys().hasAll(['userId', 'name', 'description', 'triggerType', 'stepsSummary', 'requiresApproval', 'enabled', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'name', 'description', 'triggerType', 'stepsSummary', 'requiresApproval', 'enabled', 'createdAt', 'updatedAt']) &&
+                         isValidWorkflowRecord(incoming(), userId);
+        allow update: if isOwner(userId) &&
+                         isValidId(workflowId) &&
+                         isValidWorkflowRecord(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'triggerType', 'stepsSummary', 'requiresApproval', 'enabled', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(workflowId);
+      }
+
+      match /auditLogs/{logId} {
+        allow get: if isOwner(userId) && isValidId(logId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         isValidId(logId) &&
+                         incoming().keys().hasAll(['userId', 'category', 'action', 'actor', 'riskLevel', 'status', 'details', 'createdAt']) &&
+                         incoming().keys().hasOnly(['userId', 'category', 'action', 'actor', 'riskLevel', 'status', 'details', 'createdAt']) &&
+                         isValidAuditLogRecord(incoming(), userId);
+        allow update: if false; // Audit logs are immutable after creation
+        allow delete: if isOwner(userId) && isValidId(logId);
+      }
+
+      match /conversations/{convId} {
+        allow get: if isOwner(userId) && isValidId(convId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         isValidId(convId) &&
+                         incoming().keys().hasAll(['userId', 'title', 'projectTag', 'summary', 'messageCount', 'lastMode', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'title', 'projectTag', 'summary', 'messageCount', 'lastMode', 'createdAt', 'updatedAt']) &&
+                         isValidConversationRecord(incoming(), userId);
+        allow update: if isOwner(userId) &&
+                         isValidId(convId) &&
+                         isValidConversationRecord(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['title', 'projectTag', 'summary', 'messageCount', 'lastMode', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(convId);
+      }
+    }
+  }
+}

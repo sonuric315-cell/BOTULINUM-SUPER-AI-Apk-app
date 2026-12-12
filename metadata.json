@@ -1,0 +1,6 @@
+{
+  "name": "Botulinum AI",
+  "description": "Private single-owner modular AI platform with online, offline, and hybrid intelligence, multi-agent orchestration, persistent memory, and 95-module roadmap.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
