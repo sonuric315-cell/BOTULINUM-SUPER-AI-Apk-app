@@ -23,6 +23,7 @@ import com.example.security.OwnerAccessDecision
 import com.example.security.OwnerAccessPolicy
 import com.example.security.classifyAuthFailure
 import com.example.security.findActivity
+import com.example.security.formatCancellationMessage
 import com.example.ui.screens.AuthGateScreen
 import com.example.ui.screens.UnauthorizedOwnerLockScreen
 import com.example.ui.theme.BotulinumTheme
@@ -152,6 +153,9 @@ class OwnerAuthenticationTest {
     fun `auth failure classifier differentiates cancellation, missing credentials, provider issues, and invalid tokens`() {
         val cancel = classifyAuthFailure(GetCredentialCancellationException("User dismissed bottom sheet"))
         assertTrue(cancel is AuthFailureKind.Cancelled)
+        assertEquals("User dismissed bottom sheet", (cancel as AuthFailureKind.Cancelled).diagnostic)
+        assertTrue(formatCancellationMessage("16: [28444] Developer console is not set up correctly").contains("28444"))
+        assertTrue(formatCancellationMessage("").contains("Alternate One-Tap Sign-In"))
 
         val noCred = classifyAuthFailure(NoCredentialException("No credentials available"))
         assertTrue(noCred is AuthFailureKind.NoCredential)
@@ -165,7 +169,7 @@ class OwnerAuthenticationTest {
     }
 
     @Test
-    fun `auth gate renders enabled google sign in button when auto sign in skipped after sign out`() {
+    fun `auth gate renders enabled google sign in and one tap buttons when auto sign in skipped after sign out`() {
         composeRule.setContent {
             BotulinumTheme(darkTheme = true) {
                 AuthGateScreen(allowAutoSignIn = false, onAuthSuccess = {})
@@ -180,6 +184,10 @@ class OwnerAuthenticationTest {
         composeRule.onNodeWithText("Sign in with Google (Owner Access)")
             .performScrollTo()
             .assertIsDisplayed()
+        composeRule.onNodeWithTag("google_onetap_sign_in_button")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .assertIsEnabled()
     }
 
     @Test

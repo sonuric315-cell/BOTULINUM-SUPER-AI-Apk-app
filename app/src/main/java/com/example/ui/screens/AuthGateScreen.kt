@@ -56,6 +56,8 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.R
 import com.example.security.attemptAutoSignIn
+import com.example.security.formatCancellationMessage
+import com.example.security.onGoogleOneTapClicked
 import com.example.security.onGoogleSignInClicked
 
 @Composable
@@ -192,7 +194,9 @@ fun AuthGateScreen(
                 Surface(
                     color = MaterialTheme.colorScheme.errorContainer,
                     shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("auth_error_banner")
                 ) {
                     Text(
                         text = errorMessage.orEmpty(),
@@ -219,9 +223,9 @@ fun AuthGateScreen(
                             errorMessage = msg
                         },
                         scope = scope,
-                        onAuthCancelled = {
+                        onAuthCancelled = { diagnostic ->
                             isLoading = false
-                            errorMessage = "Google Sign-In was cancelled. Select your owner account to continue."
+                            errorMessage = formatCancellationMessage(diagnostic)
                         }
                     )
                 },
@@ -251,6 +255,41 @@ fun AuthGateScreen(
                         fontWeight = FontWeight.SemiBold
                     )
                 }
+            }
+
+            OutlinedButton(
+                onClick = {
+                    errorMessage = null
+                    isLoading = true
+                    onGoogleOneTapClicked(
+                        context = context,
+                        credentialManager = credentialManager,
+                        onAuthSuccess = {
+                            isLoading = false
+                            onAuthSuccess()
+                        },
+                        onAuthError = { msg ->
+                            isLoading = false
+                            errorMessage = msg
+                        },
+                        scope = scope,
+                        onAuthCancelled = { diagnostic ->
+                            isLoading = false
+                            errorMessage = formatCancellationMessage(diagnostic)
+                        }
+                    )
+                },
+                enabled = !isLoading && !checkingAuto,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("google_onetap_sign_in_button"),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Text(
+                    text = "Alternate Google One-Tap Sign-In",
+                    style = MaterialTheme.typography.labelLarge
+                )
             }
         }
     }
